@@ -265,6 +265,47 @@ def get_block_date(driver, block):
     return None
 
 
+def occurrence_state(driver, event_url, class_date):
+    """Return the registration state of a specific class occurrence.
+
+    The by-date overview shows "Sign Up" even for classes you are already
+    registered for, so it cannot be trusted for de-duplication. This opens the
+    class's event-info page (which reports the true per-occurrence state) in a
+    separate browser tab, leaving the overview page intact, and returns one of:
+    'registered', 'open', 'notopen', 'full', or 'unknown' for the given date.
+    """
+    date_label = class_date.strftime("%B %d")  # e.g. "September 16", "October 07"
+    main = driver.current_window_handle
+    driver.switch_to.new_window("tab")
+    try:
+        driver.get(event_url)
+        try:
+            WebDriverWait(driver, config.TIMEOUT).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "section.event-area li"))
+            )
+        except TimeoutException:
+            log(f"  Could not load event page for {date_label}; treating as unknown.")
+            return "unknown"
+        for li in driver.find_elements(By.CSS_SELECTOR, "section.event-area li"):
+            if date_label not in li.text:
+                continue
+            btns = li.find_elements(By.CSS_SELECTOR, ".register_button")
+            if not btns:
+                return "unknown"
+            cls = btns[0].get_attribute("class") or ""
+            if "register-button-registered" in cls:
+                return "registered"
+            if "register-button-now" in cls:
+                return "open"
+            if "register-button-closed" in cls:
+                return "notopen" if "not yet" in (btns[0].text or "").lower() else "full"
+            return "unknown"
+        return "unknown"
+    finally:
+        driver.close()
+        driver.switch_to.window(main)
+
+
 def find_and_register(driver):
     if not config.CLASS_NAMES:
         log("No classes configured. Add classes via the web UI.")
@@ -316,15 +357,42 @@ def find_and_register(driver):
         if days_out < 6:
             log(f"  Skipping '{title}' — {days_out} day(s) away (need at least 6).")
             continue
+        event_url = ""
+        try:
+            event_url = block.find_element(
+                By.CSS_SELECTOR, "a[href*='event-info']").get_attribute("href")
+        except NoSuchElementException:
+            log(f"  '{title}' — no event-info link found; cannot verify registration state.")
         log(f"  '{title}' is {days_out} day(s) away ({class_date}).")
-        matches.append((block, btn, title))
+        matches.append((block, btn, title, class_date, event_url))
 
     if not matches:
         log("No open classes found today.")
         return False
 
-    block, btn, title = matches[-1]
-    log(f"  Found open class: '{title}' ({len(matches)} match(es) total, registering for the last)")
+    # Evaluate candidates furthest-out first. The by-date overview shows "Sign Up"
+    # even for classes already registered for, so confirm each candidate's true
+    # state on its event-info page and skip anything already registered (whether it
+    # was booked by this script or manually) or not actually open yet.
+    block = btn = title = None
+    for cand_block, cand_btn, cand_title, cand_date, cand_url in reversed(matches):
+        state = occurrence_state(driver, cand_url, cand_date) if cand_url else "unknown"
+        if state == "registered":
+            log(f"  Skipping '{cand_title}' ({cand_date}) — already registered.")
+            continue
+        if state == "full":
+            log(f"  Skipping '{cand_title}' ({cand_date}) — full.")
+            continue
+        if state == "notopen":
+            log(f"  Skipping '{cand_title}' ({cand_date}) — registration not open yet.")
+            continue
+        block, btn, title = cand_block, cand_btn, cand_title
+        log(f"  Selected '{title}' ({cand_date}) — event page state: {state}.")
+        break
+
+    if title is None:
+        log("No eligible class to register for (already registered, full, or not open yet).")
+        return False
 
     if config.DRY_RUN:
         log("  DRY RUN: Would register. Disable dry run via the web UI to sign up.")
