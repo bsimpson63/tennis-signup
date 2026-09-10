@@ -4,3 +4,6 @@ __pycache__/
 *.plist
 signup.log
 settings.json
+venv/
+signup.lock
+signup.py.bak-*
