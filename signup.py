@@ -16,7 +16,11 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import (
+    TimeoutException,
+    NoSuchElementException,
+    StaleElementReferenceException,
+)
 
 BASE_URL = "https://wac.clubautomation.com"
 
@@ -306,6 +310,84 @@ def occurrence_state(driver, event_url, class_date):
         driver.switch_to.window(main)
 
 
+def scan_for_matches(driver):
+    """Return candidate matches for the configured classes as
+    (block, btn, title, class_date, event_url) tuples.
+
+    The by-date calendar re-renders asynchronously right after it loads, which
+    can invalidate element references mid-scan (StaleElementReferenceException).
+    Wait for the block count to settle first, then re-read from scratch on any
+    stale reference, up to a few attempts. Propagates TimeoutException if no
+    blocks ever appear.
+    """
+    WebDriverWait(driver, config.TIMEOUT).until(
+        EC.presence_of_element_located((By.CSS_SELECTOR, "div.block"))
+    )
+
+    # Let the async re-render settle: wait until the block count stops changing.
+    prev = -1
+    for _ in range(10):
+        count = len(driver.find_elements(By.CSS_SELECTOR, "div.block"))
+        if count == prev:
+            break
+        prev = count
+        time.sleep(0.5)
+
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        try:
+            all_blocks = driver.find_elements(By.CSS_SELECTOR, "div.block")
+            open_blocks = [
+                b for b in all_blocks
+                if b.find_elements(By.CSS_SELECTOR, ".register_button:not(.register-button-closed)")
+            ]
+            log(f"Found {len(open_blocks)} class(es) with open registration.")
+
+            # Collect all matching blocks; the caller takes the last (furthest out).
+            matches = []
+            for block in open_blocks:
+                container_text = block.text.strip()
+                matched_name = next(
+                    (name for name in config.CLASS_NAMES if name.lower() in container_text.lower()),
+                    None
+                )
+                if not matched_name:
+                    continue
+                title = ""
+                for line in container_text.splitlines():
+                    line = line.strip()
+                    if matched_name.lower() in line.lower():
+                        title = line
+                        break
+                btn = block.find_element(By.CSS_SELECTOR, ".register_button:not(.register-button-closed)")
+                if "in cart" in (btn.text.strip() or "").lower():
+                    log(f"  Skipping '{title}' — already in cart. Clear your cart at /member/cart first.")
+                    continue
+                class_date = get_block_date(driver, block)
+                today = datetime.date.today()
+                if class_date is None:
+                    log(f"  Skipping '{title}' — could not determine class date.")
+                    continue
+                days_out = (class_date - today).days
+                if days_out < 6:
+                    log(f"  Skipping '{title}' — {days_out} day(s) away (need at least 6).")
+                    continue
+                event_url = ""
+                try:
+                    event_url = block.find_element(
+                        By.CSS_SELECTOR, "a[href*='event-info']").get_attribute("href")
+                except NoSuchElementException:
+                    log(f"  '{title}' — no event-info link found; cannot verify registration state.")
+                log(f"  '{title}' is {days_out} day(s) away ({class_date}).")
+                matches.append((block, btn, title, class_date, event_url))
+            return matches
+        except StaleElementReferenceException:
+            if attempt == attempts:
+                raise
+            log(f"  Calendar re-rendered mid-scan (attempt {attempt}/{attempts}); re-reading...")
+            time.sleep(2)
+
+
 def find_and_register(driver):
     if not config.CLASS_NAMES:
         log("No classes configured. Add classes via the web UI.")
@@ -314,57 +396,10 @@ def find_and_register(driver):
     log("Searching for: " + ", ".join(config.CLASS_NAMES))
 
     try:
-        WebDriverWait(driver, config.TIMEOUT).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "div.block"))
-        )
+        matches = scan_for_matches(driver)
     except TimeoutException:
         log(f"No class entries found on page. URL: {driver.current_url}")
         return False
-
-    all_blocks = driver.find_elements(By.CSS_SELECTOR, "div.block")
-    open_blocks = [
-        b for b in all_blocks
-        if b.find_elements(By.CSS_SELECTOR, ".register_button:not(.register-button-closed)")
-    ]
-    log(f"Found {len(open_blocks)} class(es) with open registration.")
-
-    # Collect all matching blocks, then take the last one (furthest out = newly available)
-    matches = []
-    for block in open_blocks:
-        container_text = block.text.strip()
-        matched_name = next(
-            (name for name in config.CLASS_NAMES if name.lower() in container_text.lower()),
-            None
-        )
-        if not matched_name:
-            continue
-        title = ""
-        for line in container_text.splitlines():
-            line = line.strip()
-            if matched_name.lower() in line.lower():
-                title = line
-                break
-        btn = block.find_element(By.CSS_SELECTOR, ".register_button:not(.register-button-closed)")
-        if "in cart" in (btn.text.strip() or "").lower():
-            log(f"  Skipping '{title}' — already in cart. Clear your cart at /member/cart first.")
-            continue
-        class_date = get_block_date(driver, block)
-        today = datetime.date.today()
-        if class_date is None:
-            log(f"  Skipping '{title}' — could not determine class date.")
-            continue
-        days_out = (class_date - today).days
-        if days_out < 6:
-            log(f"  Skipping '{title}' — {days_out} day(s) away (need at least 6).")
-            continue
-        event_url = ""
-        try:
-            event_url = block.find_element(
-                By.CSS_SELECTOR, "a[href*='event-info']").get_attribute("href")
-        except NoSuchElementException:
-            log(f"  '{title}' — no event-info link found; cannot verify registration state.")
-        log(f"  '{title}' is {days_out} day(s) away ({class_date}).")
-        matches.append((block, btn, title, class_date, event_url))
 
     if not matches:
         log("No open classes found today.")
