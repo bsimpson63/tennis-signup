@@ -145,8 +145,12 @@ def get_cart_item_id(driver):
     return None
 
 
-def solve_turnstile(retries=3):
-    """Use CapSolver to solve the Cloudflare Turnstile challenge."""
+def solve_turnstile(retries=5):
+    """Use CapSolver to solve the Cloudflare Turnstile challenge.
+
+    CapSolver occasionally fails a burst of solves in a row ("Captcha solve
+    failed"), so back off progressively (10s, 20s, 30s, ...) between attempts.
+    """
     capsolver.api_key = config.CAPSOLVER_API_KEY
     for attempt in range(1, retries + 1):
         try:
@@ -164,7 +168,7 @@ def solve_turnstile(retries=3):
         except Exception as e:
             log(f"  CapSolver attempt {attempt} failed: {e}")
             if attempt < retries:
-                time.sleep(5)
+                time.sleep(10 * attempt)
     return None
 
 
@@ -312,7 +316,7 @@ def occurrence_state(driver, event_url, class_date):
 
 def scan_for_matches(driver):
     """Return candidate matches for the configured classes as
-    (block, btn, title, class_date, event_url) tuples.
+    (block, btn, title, class_date, event_url, in_cart) tuples.
 
     The by-date calendar re-renders asynchronously right after it loads, which
     can invalidate element references mid-scan (StaleElementReferenceException).
@@ -360,9 +364,10 @@ def scan_for_matches(driver):
                         title = line
                         break
                 btn = block.find_element(By.CSS_SELECTOR, ".register_button:not(.register-button-closed)")
-                if "in cart" in (btn.text.strip() or "").lower():
-                    log(f"  Skipping '{title}' — already in cart. Clear your cart at /member/cart first.")
-                    continue
+                # A class left in the cart by an earlier run whose checkout failed
+                # (e.g. CapSolver outage) is kept as a candidate so this run can
+                # finish the checkout instead of skipping it.
+                in_cart = "in cart" in (btn.text.strip() or "").lower()
                 class_date = get_block_date(driver, block)
                 today = datetime.date.today()
                 if class_date is None:
@@ -378,8 +383,9 @@ def scan_for_matches(driver):
                         By.CSS_SELECTOR, "a[href*='event-info']").get_attribute("href")
                 except NoSuchElementException:
                     log(f"  '{title}' — no event-info link found; cannot verify registration state.")
-                log(f"  '{title}' is {days_out} day(s) away ({class_date}).")
-                matches.append((block, btn, title, class_date, event_url))
+                log(f"  '{title}' is {days_out} day(s) away ({class_date})"
+                    + (" — already in cart." if in_cart else "."))
+                matches.append((block, btn, title, class_date, event_url, in_cart))
             return matches
         except StaleElementReferenceException:
             if attempt == attempts:
@@ -409,20 +415,25 @@ def find_and_register(driver):
     # even for classes already registered for, so confirm each candidate's true
     # state on its event-info page and skip anything already registered (whether it
     # was booked by this script or manually) or not actually open yet.
+    # A class already in the cart only needs checkout; its event page state may
+    # not read as "open" (the spot is held by the cart), so only "registered"
+    # rules it out.
     block = btn = title = None
-    for cand_block, cand_btn, cand_title, cand_date, cand_url in reversed(matches):
+    in_cart = False
+    for cand_block, cand_btn, cand_title, cand_date, cand_url, cand_in_cart in reversed(matches):
         state = occurrence_state(driver, cand_url, cand_date) if cand_url else "unknown"
         if state == "registered":
             log(f"  Skipping '{cand_title}' ({cand_date}) — already registered.")
             continue
-        if state == "full":
+        if state == "full" and not cand_in_cart:
             log(f"  Skipping '{cand_title}' ({cand_date}) — full.")
             continue
-        if state == "notopen":
+        if state == "notopen" and not cand_in_cart:
             log(f"  Skipping '{cand_title}' ({cand_date}) — registration not open yet.")
             continue
-        block, btn, title = cand_block, cand_btn, cand_title
-        log(f"  Selected '{title}' ({cand_date}) — event page state: {state}.")
+        block, btn, title, in_cart = cand_block, cand_btn, cand_title, cand_in_cart
+        log(f"  Selected '{title}' ({cand_date}) — event page state: {state}"
+            + (", already in cart." if in_cart else "."))
         break
 
     if title is None:
@@ -433,11 +444,15 @@ def find_and_register(driver):
         log("  DRY RUN: Would register. Disable dry run via the web UI to sign up.")
         return True
 
-    # Step 1: add to cart via popup
-    driver.execute_script("arguments[0].scrollIntoView()", btn)
-    driver.execute_script("arguments[0].click()", btn)
-    if not add_to_cart(driver, title):
-        return False
+    # Step 1: add to cart via popup (skipped when resuming a checkout left in
+    # the cart by an earlier failed run)
+    if in_cart:
+        log(f"  '{title}' is already in the cart; resuming checkout.")
+    else:
+        driver.execute_script("arguments[0].scrollIntoView()", btn)
+        driver.execute_script("arguments[0].click()", btn)
+        if not add_to_cart(driver, title):
+            return False
 
     # Step 2: get cart item ID
     cart_item_id = get_cart_item_id(driver)
