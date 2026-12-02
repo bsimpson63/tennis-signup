@@ -7,8 +7,10 @@ Checkout is completed via direct API call with a CapSolver-generated Turnstile t
 
 import sys
 import re  # used in get_cart_item_id
+import argparse
 import datetime  # used in main() for timestamp
 import time
+import zoneinfo
 import requests
 import capsolver
 import config
@@ -23,9 +25,26 @@ from selenium.common.exceptions import (
 )
 
 BASE_URL = "https://wac.clubautomation.com"
+BY_DATE_URL = f"{BASE_URL}/calendar/classes?tab=by-date"
+
+# The club opens registration at midnight club time (~6 days ahead), so all
+# "today"/"days away" math uses Eastern time regardless of the host's zone.
+CLUB_TZ = zoneinfo.ZoneInfo("America/New_York")
+
+
+def now_et():
+    return datetime.datetime.now(CLUB_TZ)
+
+
+def today_et():
+    return now_et().date()
+
 
 def log(msg):
-    print(f"[tennis-signup] {msg}", flush=True)
+    # HH:MM:SS (UTC, the container's zone) on every line so opening times can
+    # be read straight from the log.
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+    print(f"[tennis-signup {stamp}] {msg}", flush=True)
 
 
 def wait_for_page_load(driver):
@@ -62,7 +81,11 @@ def login(driver):
     wait_for_page_load(driver)
     time.sleep(2)
 
+    # No implicit wait here: on a successful login there is no error element,
+    # and waiting for one just costs the full TIMEOUT.
+    driver.implicitly_wait(0)
     errors = driver.find_elements(By.CSS_SELECTOR, ".error, .alert-danger")
+    driver.implicitly_wait(config.TIMEOUT)
     if errors:
         log(f"Login failed: {errors[0].text}")
         sys.exit(1)
@@ -217,7 +240,7 @@ def parse_date_from_text(text):
         'may': 5, 'june': 6, 'july': 7, 'august': 8,
         'september': 9, 'october': 10, 'november': 11, 'december': 12,
     }
-    today = datetime.date.today()
+    today = today_et()
 
     # Try "March 30, 2026" or "Monday, March 30, 2026" (with explicit year)
     m = re.search(r'\b([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})\b', text)
@@ -314,9 +337,24 @@ def occurrence_state(driver, event_url, class_date):
         driver.switch_to.window(main)
 
 
-def scan_for_matches(driver):
+_TIME_LINE = re.compile(r"\d{1,2}:\d{2}\s*[ap]m\s*-", re.I)
+
+
+def block_title(block_text):
+    """The block's "09:00am - 10:00am <Class name>" line (or its first line)."""
+    lines = [l.strip() for l in block_text.splitlines() if l.strip()]
+    for line in lines:
+        if _TIME_LINE.search(line):
+            return line
+    return lines[0] if lines else ""
+
+
+def scan_for_matches(driver, on_open_blocks=None, quiet=False):
     """Return candidate matches for the configured classes as
     (block, btn, title, class_date, event_url, in_cart) tuples.
+
+    on_open_blocks, if given, is called with [(class_date, title), ...] for
+    every class (configured or not) whose registration button is open.
 
     The by-date calendar re-renders asynchronously right after it loads, which
     can invalidate element references mid-scan (StaleElementReferenceException).
@@ -327,6 +365,18 @@ def scan_for_matches(driver):
     WebDriverWait(driver, config.TIMEOUT).until(
         EC.presence_of_element_located((By.CSS_SELECTOR, "div.block"))
     )
+    # The driver's implicit wait makes every find_elements() that matches
+    # nothing (e.g. a closed class has no open button) block for the full
+    # TIMEOUT, which turned one scan into ~10 minutes. The page is already
+    # loaded here, so look up elements without waiting.
+    driver.implicitly_wait(0)
+    try:
+        return _scan_for_matches(driver, on_open_blocks, quiet)
+    finally:
+        driver.implicitly_wait(config.TIMEOUT)
+
+
+def _scan_for_matches(driver, on_open_blocks, quiet):
 
     # Let the async re-render settle: wait until the block count stops changing.
     prev = -1
@@ -345,10 +395,15 @@ def scan_for_matches(driver):
                 b for b in all_blocks
                 if b.find_elements(By.CSS_SELECTOR, ".register_button:not(.register-button-closed)")
             ]
-            log(f"Found {len(open_blocks)} class(es) with open registration.")
+            if not quiet:
+                log(f"Found {len(open_blocks)} class(es) with open registration.")
+            if on_open_blocks:
+                on_open_blocks([(get_block_date(driver, b), block_title(b.text))
+                                for b in open_blocks])
 
             # Collect all matching blocks; the caller takes the last (furthest out).
             matches = []
+            today = today_et()
             for block in open_blocks:
                 container_text = block.text.strip()
                 matched_name = next(
@@ -369,13 +424,13 @@ def scan_for_matches(driver):
                 # finish the checkout instead of skipping it.
                 in_cart = "in cart" in (btn.text.strip() or "").lower()
                 class_date = get_block_date(driver, block)
-                today = datetime.date.today()
                 if class_date is None:
                     log(f"  Skipping '{title}' — could not determine class date.")
                     continue
                 days_out = (class_date - today).days
                 if days_out < 6:
-                    log(f"  Skipping '{title}' — {days_out} day(s) away (need at least 6).")
+                    if not quiet:
+                        log(f"  Skipping '{title}' — {days_out} day(s) away (need at least 6).")
                     continue
                 event_url = ""
                 try:
@@ -383,8 +438,9 @@ def scan_for_matches(driver):
                         By.CSS_SELECTOR, "a[href*='event-info']").get_attribute("href")
                 except NoSuchElementException:
                     log(f"  '{title}' — no event-info link found; cannot verify registration state.")
-                log(f"  '{title}' is {days_out} day(s) away ({class_date})"
-                    + (" — already in cart." if in_cart else "."))
+                if not quiet:
+                    log(f"  '{title}' is {days_out} day(s) away ({class_date})"
+                        + (" — already in cart." if in_cart else "."))
                 matches.append((block, btn, title, class_date, event_url, in_cart))
             return matches
         except StaleElementReferenceException:
@@ -394,22 +450,35 @@ def scan_for_matches(driver):
             time.sleep(2)
 
 
-def find_and_register(driver):
+def find_and_register(driver, on_open_blocks=None, quiet=False, state_cache=None):
+    """Scan the (already loaded) by-date view and register for the furthest-out
+    eligible configured class.
+
+    Returns "registered", "dry_run", "none" (nothing eligible) or "failed"
+    (a registration was attempted but did not complete).
+
+    quiet / state_cache are used by --watch, which calls this every few
+    seconds: quiet drops the per-scan chatter, and state_cache remembers
+    occurrences already seen as registered or full so their event pages are
+    not re-opened (and re-logged) on every poll.
+    """
     if not config.CLASS_NAMES:
         log("No classes configured. Add classes via the web UI.")
-        return False
+        return "none"
 
-    log("Searching for: " + ", ".join(config.CLASS_NAMES))
+    if not quiet:
+        log("Searching for: " + ", ".join(config.CLASS_NAMES))
 
     try:
-        matches = scan_for_matches(driver)
+        matches = scan_for_matches(driver, on_open_blocks, quiet)
     except TimeoutException:
         log(f"No class entries found on page. URL: {driver.current_url}")
-        return False
+        return "none"
 
     if not matches:
-        log("No open classes found today.")
-        return False
+        if not quiet:
+            log("No open classes found today.")
+        return "none"
 
     # Evaluate candidates furthest-out first. The by-date overview shows "Sign Up"
     # even for classes already registered for, so confirm each candidate's true
@@ -421,7 +490,12 @@ def find_and_register(driver):
     block = btn = title = None
     in_cart = False
     for cand_block, cand_btn, cand_title, cand_date, cand_url, cand_in_cart in reversed(matches):
+        key = (cand_date, cand_title)
+        if state_cache is not None and key in state_cache and not cand_in_cart:
+            continue  # already logged as registered/full during this watch
         state = occurrence_state(driver, cand_url, cand_date) if cand_url else "unknown"
+        if state_cache is not None and state in ("registered", "full"):
+            state_cache[key] = state
         if state == "registered":
             log(f"  Skipping '{cand_title}' ({cand_date}) — already registered.")
             continue
@@ -437,12 +511,15 @@ def find_and_register(driver):
         break
 
     if title is None:
-        log("No eligible class to register for (already registered, full, or not open yet).")
-        return False
+        if not quiet:
+            log("No eligible class to register for (already registered, full, or not open yet).")
+        return "none"
 
     if config.DRY_RUN:
         log("  DRY RUN: Would register. Disable dry run via the web UI to sign up.")
-        return True
+        if state_cache is not None:
+            state_cache[(cand_date, title)] = "dry_run"
+        return "dry_run"
 
     # Step 1: add to cart via popup (skipped when resuming a checkout left in
     # the cart by an earlier failed run)
@@ -452,49 +529,164 @@ def find_and_register(driver):
         driver.execute_script("arguments[0].scrollIntoView()", btn)
         driver.execute_script("arguments[0].click()", btn)
         if not add_to_cart(driver, title):
-            return False
+            return "failed"
 
     # Step 2: get cart item ID
     cart_item_id = get_cart_item_id(driver)
     if not cart_item_id:
-        return False
+        return "failed"
 
     # Step 3: solve Turnstile
     turnstile_token = solve_turnstile()
     if not turnstile_token:
         log("  Failed to get Turnstile token from CapSolver.")
-        return False
+        return "failed"
 
     if config.CAPTCHA_TEST_ONLY:
         log("  CAPTCHA_TEST_ONLY: Turnstile solved successfully. Skipping payment submission.")
         log("  Clear your cart at /member/cart before running again.")
-        return True
+        return "dry_run"
 
     # Step 4: submit payment directly via requests
     response = submit_payment(driver, cart_item_id, turnstile_token)
 
     if response.status_code == 200 and "error-field" not in response.text:
         log(f"Successfully registered for '{title}'!")
-        return True
+        return "registered"
     elif response.status_code == 200:
         match = re.search(r'class="error-field[^"]*">\s*(.*?)\s*<br', response.text, re.DOTALL)
         error_msg = match.group(1).strip() if match else "Unknown error (check response body above)"
         log(f"  Registration failed: {error_msg}")
-        return False
+        return "failed"
     else:
         log(f"Payment submission returned status {response.status_code}. Check your account.")
-        return False
+        return "failed"
 
 
-def main():
-    log(datetime.datetime.now().strftime("Starting at %Y-%m-%d %H:%M:%S"))
+# --watch: poll the calendar around midnight Eastern, when registration opens.
+WATCH_LEAD = datetime.timedelta(minutes=10)    # start up to this long before midnight
+WATCH_AFTER = datetime.timedelta(minutes=10)   # keep polling this long after it
+FAST_POLL_SPAN = datetime.timedelta(minutes=3)  # poll fast within this of midnight
+FAST_POLL_SECS = 10
+SLOW_POLL_SECS = 30
+
+
+def nearest_opening(now):
+    """The midnight ET that `now` is within the watch window of, else None."""
+    next_midnight = datetime.datetime.combine(
+        now.date() + datetime.timedelta(days=1), datetime.time(0), tzinfo=CLUB_TZ)
+    if next_midnight - now <= WATCH_LEAD:
+        return next_midnight
+    this_midnight = datetime.datetime.combine(now.date(), datetime.time(0), tzinfo=CLUB_TZ)
+    if now - this_midnight < WATCH_AFTER:
+        return this_midnight
+    return None
+
+
+def fmt_et(t):
+    return t.astimezone(CLUB_TZ).strftime("%H:%M:%S ET")
+
+
+def watch(driver, end, midnight=None):
+    """Reload the by-date view every few seconds until `end`, registering as
+    soon as a configured class opens, and log exactly when each class (any
+    class, not just configured ones) first shows open registration."""
+    seen = {}          # (date, title) -> ET time first seen open
+    state_cache = {}
+    prev_poll = None   # ET time of the previous successful poll
+    polls = 0
+    log(f"Watching until {fmt_et(end)}"
+        + (f" (registration expected at {fmt_et(midnight)})" if midnight else "") + ".")
+
+    def on_open(blocks):
+        current = {(d, t) for d, t in blocks}
+        if prev_poll is None:
+            furthest = max((d for d, _ in current if d), default=None)
+            log(f"  Baseline at {fmt_et(poll_time)}: {len(current)} open class(es), "
+                f"furthest out {furthest}.")
+            for key in current:
+                seen[key] = None
+            return
+        for d, t in sorted(current - set(seen), key=lambda k: (str(k[0]), k[1])):
+            seen[(d, t)] = poll_time
+            days = (d - poll_time.date()).days if d else "?"
+            log(f"  OPENED {d} ({days}d out) '{t}' — first seen {fmt_et(poll_time)}, "
+                f"not open at {fmt_et(prev_poll)}.")
+        for d, t in sorted(set(seen) - current, key=lambda k: (str(k[0]), k[1])):
+            log(f"  no longer open: {d} '{t}' (as of {fmt_et(poll_time)}).")
+            del seen[(d, t)]
+
+    while True:
+        poll_time = now_et()
+        try:
+            driver.get(BY_DATE_URL)
+            wait_for_page_load(driver)
+            driver.implicitly_wait(0)
+            logged_out = driver.find_elements(By.NAME, "login")
+            driver.implicitly_wait(config.TIMEOUT)
+            if logged_out:
+                log("  Session expired; logging in again.")
+                login(driver)
+                continue
+            result = find_and_register(driver, on_open, quiet=True, state_cache=state_cache)
+            polls += 1
+            prev_poll = poll_time
+            if result == "registered":
+                log("  Registered; continuing to watch for timing data.")
+        except Exception as e:
+            log(f"  Poll at {fmt_et(poll_time)} failed: {e}")
+
+        now = now_et()
+        if now >= end:
+            break
+        fast = midnight is not None and abs(now - midnight) <= FAST_POLL_SPAN
+        next_poll = poll_time + datetime.timedelta(seconds=FAST_POLL_SECS if fast else SLOW_POLL_SECS)
+        time.sleep(max(0.0, (min(next_poll, end) - now).total_seconds()))
+
+    log(f"Watch finished: {polls} poll(s).")
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--watch", action="store_true",
+                   help="Within 10 min of midnight ET, poll every 10-30s until "
+                        "00:10 ET instead of doing a single pass; otherwise exit.")
+    p.add_argument("--watch-minutes", type=float, metavar="N",
+                   help="(testing) Poll starting now for N minutes.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Find classes but do not register (overrides settings.json).")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.dry_run:
+        config.DRY_RUN = True
+
+    end = midnight = None
+    if args.watch_minutes:
+        end = now_et() + datetime.timedelta(minutes=args.watch_minutes)
+    elif args.watch:
+        midnight = nearest_opening(now_et())
+        if midnight is None:
+            log(f"--watch: not within {WATCH_LEAD} of midnight ET "
+                f"({fmt_et(now_et())}); nothing to do.")
+            return
+        end = midnight + WATCH_AFTER
+
+    log(datetime.datetime.now().strftime("Starting at %Y-%m-%d %H:%M:%S")
+        + (" (watch mode)" if end else "") + (" [dry run]" if config.DRY_RUN else ""))
     driver = make_driver()
     driver.implicitly_wait(config.TIMEOUT)
 
     try:
         login(driver)
-        load_by_date_view(driver)
-        find_and_register(driver)
+        if end:
+            log("Searching for: " + ", ".join(config.CLASS_NAMES))
+            watch(driver, end, midnight)
+        else:
+            load_by_date_view(driver)
+            find_and_register(driver)
     except Exception as e:
         log(f"Error: {e}")
         raise
